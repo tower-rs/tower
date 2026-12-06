@@ -243,12 +243,9 @@ impl RttEstimate {
         );
         let rtt = nanos(recv_at.saturating_duration_since(sent_at));
 
-        let now = Instant::now();
-        debug_assert!(
-            self.update_at <= now,
-            "update_at={:?} in the future",
-            self.update_at
-        );
+        // `recv_at` is read before the lock is taken, so another update may
+        // already be ahead of it.
+        let now = recv_at.max(self.update_at);
 
         self.rtt_ns = if self.rtt_ns < rtt {
             // For Peak-EWMA, always use the worst-case (peak) value as the estimate for
@@ -390,6 +387,24 @@ mod tests {
 
         time::advance(Duration::from_secs(10)).await;
         assert!(svc.load() < Cost(100_000.0));
+    }
+
+    // A response that was received before the last update must not move the
+    // time of that update backwards.
+    #[tokio::test]
+    async fn late_update() {
+        time::pause();
+
+        let decay_ns = NANOS_PER_MILLI * 1_000.0;
+        let mut rtt = RttEstimate::new(10.0 * NANOS_PER_MILLI);
+        let recv_at = Instant::now();
+
+        time::advance(Duration::from_millis(100)).await;
+        rtt.decay(decay_ns);
+        let update_at = rtt.update_at;
+
+        rtt.update(recv_at, recv_at, decay_ns);
+        assert_eq!(rtt.update_at, update_at);
     }
 
     #[test]
