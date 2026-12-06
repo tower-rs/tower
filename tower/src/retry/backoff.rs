@@ -159,10 +159,14 @@ impl<R: Rng> ExponentialBackoff<R> {
                 "rng returns values between 0.0 and 1.0"
             );
             let rand_jitter = jitter_factor * self.jitter;
-            let secs = (base.as_secs() as f64) * rand_jitter;
-            let nanos = (base.subsec_nanos() as f64) * rand_jitter;
+            let jitter = base.as_secs_f64() * rand_jitter;
             let remaining = self.max - base;
-            time::Duration::new(secs as u64, nanos as u32).min(remaining)
+            // Compare as floats first, `from_secs_f64` panics on overflow.
+            if jitter >= remaining.as_secs_f64() {
+                remaining
+            } else {
+                time::Duration::from_secs_f64(jitter)
+            }
         }
     }
 }
@@ -259,6 +263,29 @@ mod tests {
                 TestResult::from_bool(j > time::Duration::default())
             }
         }
+    }
+
+    #[test]
+    fn jitter_keeps_fractional_seconds() {
+        let max = time::Duration::from_secs(60);
+        let rng = HasherRng::default();
+        let mut backoff = ExponentialBackoffMaker::new(time::Duration::from_secs(1), max, 0.5, rng)
+            .unwrap()
+            .make_backoff();
+
+        // Half of a one second base is always below a full second.
+        let base = time::Duration::from_secs(1);
+        let j = backoff.jitter(base);
+        assert!(
+            j > time::Duration::default(),
+            "no jitter for a {:?} base",
+            base
+        );
+        assert!(j <= base / 2);
+
+        let base = time::Duration::from_secs(8);
+        let whole = (0..32).all(|_| backoff.jitter(base).subsec_nanos() == 0);
+        assert!(!whole, "jitter for a {:?} base is only whole seconds", base);
     }
 
     #[test]
