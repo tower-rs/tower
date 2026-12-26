@@ -176,7 +176,11 @@ where
         Self {
             router: self.router.clone(),
             services: self.services.clone(),
-            not_ready: self.not_ready.clone(),
+            // A clone wraps fresh copies of the inner services, which have
+            // not been polled for readiness yet. Readiness is tracked per
+            // clone, so the clone must start with every service not ready,
+            // rather than inheriting the original's readiness state.
+            not_ready: (0..self.services.len()).collect(),
             _phantom: PhantomData,
         }
     }
