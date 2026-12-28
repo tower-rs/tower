@@ -13,26 +13,26 @@ use std::{
 pin_project! {
     /// Future of the `Mock` response.
     #[derive(Debug)]
-    pub struct ResponseFuture<T> {
+    pub struct ResponseFuture<T, E = Error> {
         #[pin]
-        rx: Option<Rx<T>>,
+        rx: Option<Rx<T, E>>,
     }
 }
 
-type Rx<T> = oneshot::Receiver<Result<T, Error>>;
+type Rx<T, E> = oneshot::Receiver<Result<T, E>>;
 
-impl<T> ResponseFuture<T> {
-    pub(crate) fn new(rx: Rx<T>) -> ResponseFuture<T> {
+impl<T, E> ResponseFuture<T, E> {
+    pub(crate) fn new(rx: Rx<T, E>) -> ResponseFuture<T, E> {
         ResponseFuture { rx: Some(rx) }
     }
 
-    pub(crate) fn closed() -> ResponseFuture<T> {
+    pub(crate) fn closed() -> ResponseFuture<T, E> {
         ResponseFuture { rx: None }
     }
 }
 
-impl<T> Future for ResponseFuture<T> {
-    type Output = Result<T, Error>;
+impl<T, E: From<error::Closed>> Future for ResponseFuture<T, E> {
+    type Output = Result<T, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         match self.project().rx.as_pin_mut() {
