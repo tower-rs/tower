@@ -9,7 +9,6 @@ authors = ["Tower Maintainers <team@tower-rs.com>"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/tower-rs/tower"
-homepage = "https://github.com/tower-rs/tower"
 description = """
 Tower is a library of modular and reusable components for building robust
 clients and servers.
