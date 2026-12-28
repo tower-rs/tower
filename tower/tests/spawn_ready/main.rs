@@ -3,7 +3,7 @@
 mod support;
 
 use tokio::time;
-use tokio_test::{assert_pending, assert_ready, assert_ready_err, assert_ready_ok};
+use tokio_test::{assert_pending, assert_ready_err, assert_ready_ok};
 use tower::spawn_ready::{SpawnReady, SpawnReadyLayer};
 use tower::util::ServiceExt;
 use tower_test::mock;
