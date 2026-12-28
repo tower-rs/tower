@@ -52,30 +52,30 @@ where
 
 /// A mock service
 #[derive(Debug)]
-pub struct Mock<T, U> {
+pub struct Mock<T, U, E = Error> {
     id: u64,
-    tx: Mutex<Tx<T, U>>,
-    state: Arc<Mutex<State>>,
+    tx: Mutex<Tx<T, U, E>>,
+    state: Arc<Mutex<State<E>>>,
     can_send: bool,
 }
 
 /// Handle to the `Mock`.
 #[derive(Debug)]
-pub struct Handle<T, U> {
-    rx: Rx<T, U>,
-    state: Arc<Mutex<State>>,
+pub struct Handle<T, U, E = Error> {
+    rx: Rx<T, U, E>,
+    state: Arc<Mutex<State<E>>>,
 }
 
-type Request<T, U> = (T, SendResponse<U>);
+type Request<T, U, E> = (T, SendResponse<U, E>);
 
 /// Send a response in reply to a received request.
 #[derive(Debug)]
-pub struct SendResponse<T> {
-    tx: oneshot::Sender<Result<T, Error>>,
+pub struct SendResponse<T, E = Error> {
+    tx: oneshot::Sender<Result<T, E>>,
 }
 
 #[derive(Debug)]
-struct State {
+struct State<E> {
     /// Tracks the number of requests that can be sent through
     rem: u64,
 
@@ -89,14 +89,32 @@ struct State {
     next_clone_id: u64,
 
     /// Tracks the next error to yield (if any)
-    err_with: Option<Error>,
+    err_with: Option<E>,
 }
 
-type Tx<T, U> = mpsc::UnboundedSender<Request<T, U>>;
-type Rx<T, U> = mpsc::UnboundedReceiver<Request<T, U>>;
+type Tx<T, U, E> = mpsc::UnboundedSender<Request<T, U, E>>;
+type Rx<T, U, E> = mpsc::UnboundedReceiver<Request<T, U, E>>;
 
 /// Create a new `Mock` and `Handle` pair.
 pub fn pair<T, U>() -> (Mock<T, U>, Handle<T, U>) {
+    pair_with_error()
+}
+
+/// Create a mock service and handle with a custom error type.
+///
+/// Both readiness and response errors use `E`. The service converts
+/// [`error::Closed`] into `E` if the handle or a response sender is dropped.
+/// Use [`pair`] for the default boxed error.
+///
+/// ```
+/// use tower_test::mock::{self, error::Closed};
+///
+/// let (service, handle) = mock::pair_with_error::<String, String, Closed>();
+/// let mut service = mock::Spawn::new(service);
+/// drop(handle);
+/// assert!(matches!(service.poll_ready(), std::task::Poll::Ready(Err(_))));
+/// ```
+pub fn pair_with_error<T, U, E: From<error::Closed>>() -> (Mock<T, U, E>, Handle<T, U, E>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let tx = Mutex::new(tx);
 
@@ -114,15 +132,16 @@ pub fn pair<T, U>() -> (Mock<T, U>, Handle<T, U>) {
     (mock, handle)
 }
 
-impl<T, U> Service<T> for Mock<T, U> {
+impl<T, U, E: From<error::Closed>> Service<T> for Mock<T, U, E> {
     type Response = U;
-    type Error = Error;
-    type Future = ResponseFuture<U>;
+    type Error = E;
+    type Future = ResponseFuture<U, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let mut state = self.state.lock().unwrap();
 
         if state.is_closed {
+            drop(state);
             return Poll::Ready(Err(error::Closed::new().into()));
         }
 
@@ -186,7 +205,7 @@ impl<T, U> Service<T> for Mock<T, U> {
     }
 }
 
-impl<T, U> Clone for Mock<T, U> {
+impl<T, U, E> Clone for Mock<T, U, E> {
     fn clone(&self) -> Self {
         let id = {
             let mut state = self.state.lock().unwrap();
@@ -208,7 +227,7 @@ impl<T, U> Clone for Mock<T, U> {
     }
 }
 
-impl<T, U> Drop for Mock<T, U> {
+impl<T, U, E> Drop for Mock<T, U, E> {
     fn drop(&mut self) {
         let mut state = match self.state.lock() {
             Ok(v) => v,
@@ -227,14 +246,14 @@ impl<T, U> Drop for Mock<T, U> {
 
 // ===== impl Handle =====
 
-impl<T, U> Handle<T, U> {
+impl<T, U, E> Handle<T, U, E> {
     /// Asynchronously gets the next request
-    pub fn poll_request(&mut self) -> Poll<Option<Request<T, U>>> {
+    pub fn poll_request(&mut self) -> Poll<Option<Request<T, U, E>>> {
         tokio_test::task::spawn(()).enter(|cx, _| Box::pin(self.rx.recv()).as_mut().poll(cx))
     }
 
     /// Gets the next request.
-    pub async fn next_request(&mut self) -> Option<Request<T, U>> {
+    pub async fn next_request(&mut self) -> Option<Request<T, U, E>> {
         self.rx.recv().await
     }
 
@@ -251,7 +270,7 @@ impl<T, U> Handle<T, U> {
     }
 
     /// Make the next poll_ method error with the given error.
-    pub fn send_error<E: Into<Error>>(&mut self, e: E) {
+    pub fn send_error<Err: Into<E>>(&mut self, e: Err) {
         let mut state = self.state.lock().unwrap();
         state.err_with = Some(e.into());
 
@@ -261,7 +280,7 @@ impl<T, U> Handle<T, U> {
     }
 }
 
-impl<T, U> Drop for Handle<T, U> {
+impl<T, U, E> Drop for Handle<T, U, E> {
     fn drop(&mut self) {
         let mut state = match self.state.lock() {
             Ok(v) => v,
@@ -284,7 +303,7 @@ impl<T, U> Drop for Handle<T, U> {
 
 // ===== impl SendResponse =====
 
-impl<T> SendResponse<T> {
+impl<T, E> SendResponse<T, E> {
     /// Resolve the pending request future for the linked request with the given response.
     pub fn send_response(self, response: T) {
         // TODO: Should the result be dropped?
@@ -292,7 +311,7 @@ impl<T> SendResponse<T> {
     }
 
     /// Resolve the pending request future for the linked request with the given error.
-    pub fn send_error<E: Into<Error>>(self, err: E) {
+    pub fn send_error<Err: Into<E>>(self, err: Err) {
         // TODO: Should the result be dropped?
         let _ = self.tx.send(Err(err.into()));
     }
@@ -300,8 +319,8 @@ impl<T> SendResponse<T> {
 
 // ===== impl State =====
 
-impl State {
-    fn new() -> State {
+impl<E> State<E> {
+    fn new() -> Self {
         State {
             rem: u64::MAX,
             tasks: HashMap::new(),
