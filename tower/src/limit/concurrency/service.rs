@@ -66,11 +66,13 @@ where
         // acquire one first.
         if self.permit.is_none() {
             self.permit = ready!(self.semaphore.poll_acquire(cx));
-            debug_assert!(
-                self.permit.is_some(),
-                "ConcurrencyLimit semaphore is never closed, so `poll_acquire` \
-                 should never fail",
-            );
+            if self.permit.is_none() {
+                // The semaphore was closed (only possible for a shared
+                // semaphore passed to `with_semaphore`), so no permit can
+                // ever be granted. Report `Pending` rather than readiness:
+                // a following `call` would have no permit to take.
+                return Poll::Pending;
+            }
         }
 
         // Once we've acquired a permit (or if we already had one), poll the
