@@ -82,6 +82,12 @@ where
     type Future = ResponseFuture<S::Future, M::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.error.is_some() {
+            // A connect error is queued to be surfaced by the next `call()`;
+            // stay ready without starting another connection attempt.
+            return Poll::Ready(Ok(()));
+        }
+
         loop {
             match &mut self.state {
                 State::Idle => {
@@ -167,5 +173,104 @@ where
             .field("state", &self.state)
             .field("target", &self.target)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    #[derive(Clone, Debug)]
+    struct DummyService {
+        id: usize,
+    }
+
+    impl Service<()> for DummyService {
+        type Response = usize;
+        type Error = &'static str;
+        type Future = std::future::Ready<Result<usize, &'static str>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: ()) -> Self::Future {
+            std::future::ready(Ok(self.id))
+        }
+    }
+
+    enum ConnectAction {
+        Err(&'static str),
+        Pending,
+        Ok(usize),
+    }
+
+    struct ScriptedMakeService {
+        actions: VecDeque<ConnectAction>,
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl Service<()> for ScriptedMakeService {
+        type Response = DummyService;
+        type Error = &'static str;
+        type Future = Pin<Box<dyn Future<Output = Result<DummyService, &'static str>>>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _target: ()) -> Self::Future {
+            self.calls.set(self.calls.get() + 1);
+            match self.actions.pop_front().expect("unexpected make_service") {
+                ConnectAction::Err(e) => Box::pin(std::future::ready(Err(e))),
+                ConnectAction::Pending => Box::pin(std::future::pending()),
+                ConnectAction::Ok(id) => Box::pin(std::future::ready(Ok(DummyService { id }))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_ready_stays_ready_with_pending_connect_error() {
+        let calls = Rc::new(Cell::new(0));
+        let mk = ScriptedMakeService {
+            actions: VecDeque::from([ConnectAction::Err("connect failed"), ConnectAction::Pending]),
+            calls: calls.clone(),
+        };
+        let mut svc = tower_test::mock::Spawn::new(Reconnect::new(mk, ()));
+
+        tokio_test::assert_ready_ok!(svc.poll_ready());
+        // Repeated poll_ready before call() must remain Ready(Ok(())) and must not reconnect.
+        tokio_test::assert_ready_ok!(svc.poll_ready());
+        assert_eq!(calls.get(), 1);
+
+        let err = svc.call(()).await.unwrap_err();
+        assert_eq!(err.to_string(), "connect failed");
+    }
+
+    #[tokio::test]
+    async fn poll_ready_does_not_connect_under_stale_error_and_reconnects_after_call() {
+        let calls = Rc::new(Cell::new(0));
+        let mk = ScriptedMakeService {
+            actions: VecDeque::from([ConnectAction::Err("connect failed"), ConnectAction::Ok(42)]),
+            calls: calls.clone(),
+        };
+        let mut svc = tower_test::mock::Spawn::new(Reconnect::new(mk, ()));
+
+        tokio_test::assert_ready_ok!(svc.poll_ready());
+        tokio_test::assert_ready_ok!(svc.poll_ready());
+        assert_eq!(calls.get(), 1);
+
+        // First call consumes the stored connect error.
+        let err = svc.call(()).await.unwrap_err();
+        assert_eq!(err.to_string(), "connect failed");
+
+        // Subsequent poll_ready reconnects cleanly and call() reaches the new healthy service.
+        tokio_test::assert_ready_ok!(svc.poll_ready());
+        assert_eq!(calls.get(), 2);
+        let res = svc.call(()).await.unwrap();
+        assert_eq!(res, 42);
     }
 }
