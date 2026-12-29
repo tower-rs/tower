@@ -311,7 +311,7 @@ fn nanos(d: Duration) -> f64 {
 mod tests {
     use std::{future, time::Duration};
     use tokio::time;
-    use tokio_test::{assert_ready, assert_ready_ok, task};
+    use tokio_test::{assert_ready_ok, task};
 
     use super::*;
 
