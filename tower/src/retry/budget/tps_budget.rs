@@ -124,16 +124,27 @@ impl TpsBudget {
         let to_commit = self.writer.swap(0, Ordering::SeqCst);
         self.slots[gen.index].store(to_commit, Ordering::SeqCst);
 
-        let mut diff = diff;
+        let mut diff = diff - self.window;
         let mut idx = (gen.index + 1) % self.slots.len();
-        while diff > self.window {
+        if diff >= self.window * self.slots.len() as u32 {
+            for slot in self.slots.iter() {
+                slot.store(0, Ordering::SeqCst);
+            }
+            gen.index = 0;
+            gen.time = now;
+            return;
+        }
+        while diff >= self.window {
             self.slots[idx].store(0, Ordering::SeqCst);
             diff -= self.window;
             idx = (idx + 1) % self.slots.len();
         }
+        // Clear the newly active slot whose aged-out value has expired;
+        // live updates for this window accumulate in `self.writer`.
+        self.slots[idx].store(0, Ordering::SeqCst);
 
         gen.index = idx;
-        gen.time = now;
+        gen.time = now - diff;
     }
 
     fn sum(&self) -> isize {
@@ -255,6 +266,60 @@ mod tests {
         assert!(bgt.withdraw());
         assert!(bgt.withdraw());
 
+        assert!(!bgt.withdraw());
+    }
+
+    #[tokio::test]
+    async fn tps_deposit_survives_steady_rotations_within_ttl() {
+        time::pause();
+
+        let bgt = TpsBudget::new(Duration::from_secs(1), 0, 0.5);
+        bgt.deposit();
+
+        // Advance past each 100ms window by 1ms six times (t = 606ms < 1s ttl).
+        // Each call exercises expire() with diff in (window, 2*window).
+        for _ in 0..6 {
+            time::advance(Duration::from_millis(101)).await;
+            assert!(!bgt.withdraw());
+        }
+
+        // Deposit from t = 0 must still be live at t = 606ms.
+        bgt.deposit();
+        assert!(bgt.withdraw());
+    }
+
+    #[tokio::test]
+    async fn tps_deposit_expires_after_full_ttl() {
+        time::pause();
+
+        let bgt = TpsBudget::new(Duration::from_secs(1), 0, 1.0);
+        bgt.deposit();
+
+        // Still valid at 999ms (just under 1s ttl) after rotating expired windows.
+        time::advance(Duration::from_millis(999)).await;
+        bgt.expire();
+        assert_eq!(bgt.sum(), 1);
+
+        // Expired at 1000ms (exact 1s ttl across 10 windows).
+        time::advance(Duration::from_millis(1)).await;
+        assert!(!bgt.withdraw());
+    }
+
+    #[tokio::test]
+    async fn tps_no_subwindow_drift_across_199ms_ticks() {
+        time::pause();
+
+        let bgt = TpsBudget::new(Duration::from_secs(1), 0, 1.0);
+        bgt.deposit();
+
+        // Five 199ms advances = 995ms total (< 1s ttl), rotating on each tick;
+        // preserving the sub-window remainder ensures the next 10ms crosses 1s.
+        for _ in 0..5 {
+            time::advance(Duration::from_millis(199)).await;
+            bgt.expire();
+            assert_eq!(bgt.sum(), 1);
+        }
+        time::advance(Duration::from_millis(10)).await;
         assert!(!bgt.withdraw());
     }
 }
