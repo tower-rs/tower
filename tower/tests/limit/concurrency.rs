@@ -214,3 +214,25 @@ async fn multi_waiters() {
 
     assert!(s3.is_woken());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_shared_semaphore_is_not_ready() {
+    use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Poll;
+    use tokio::sync::Semaphore;
+    use tower::limit::concurrency::ConcurrencyLimit;
+    use tower::{service_fn, Service};
+
+    let semaphore = Arc::new(Semaphore::new(1));
+    semaphore.close();
+    let mut service = ConcurrencyLimit::with_semaphore(
+        service_fn(|req: ()| async move { Ok::<_, std::convert::Infallible>(req) }),
+        semaphore,
+    );
+
+    // A closed semaphore can never grant a permit, so the service must not
+    // report readiness (a following `call` would panic for lack of a permit).
+    let poll = poll_fn(|cx| Poll::Ready(service.poll_ready(cx))).await;
+    assert!(matches!(poll, Poll::Pending), "got {:?}", poll);
+}
