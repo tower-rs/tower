@@ -63,6 +63,22 @@ where
     /// This is useful if you do not want to spawn directly onto the tokio runtime
     /// but instead want to use your own executor. This will return the [`Buffer`] and
     /// the background `Worker` that you can then spawn.
+    ///
+    /// To recover the inner service after draining the buffer, retain ownership
+    /// of the worker and call `into_inner` after it completes:
+    ///
+    /// ```
+    /// # #[cfg(feature = "util")]
+    /// # async fn example() {
+    /// use tower::{buffer::Buffer, service_fn};
+    ///
+    /// let service = service_fn(|n: u32| async move { Ok::<_, std::convert::Infallible>(n) });
+    /// let (buffer, mut worker) = Buffer::pair(service, 10);
+    /// drop(buffer);
+    /// (&mut worker).await;
+    /// let service = worker.into_inner();
+    /// # }
+    /// ```
     pub fn pair<S>(service: S, bound: usize) -> (Self, Worker<S, Req>)
     where
         S: Service<Req, Future = F> + Send + 'static,
