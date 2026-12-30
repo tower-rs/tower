@@ -437,6 +437,56 @@ async fn doesnt_leak_permits() {
     assert_ready_ok!(ready3.poll());
 }
 
+#[tokio::test]
+async fn recover_service_after_draining_buffer() {
+    let (service, mut handle) = mock::pair::<_, ()>();
+    let (mut buffer, mut worker) = Buffer::pair(service, 1);
+    let response = buffer.ready().await.unwrap().call("buffered");
+    drop(buffer);
+
+    (&mut worker).await;
+    let mut service = worker.into_inner();
+    let direct = service.ready().await.unwrap().call("direct");
+
+    assert_request_eq!(handle, "buffered").send_response(());
+    assert_request_eq!(handle, "direct").send_response(());
+    response.await.unwrap();
+    direct.await.unwrap();
+}
+
+#[tokio::test]
+async fn recovering_service_closes_undispatched_requests() {
+    let (service, mut handle) = mock::pair::<_, ()>();
+    handle.allow(0);
+    let (mut buffer, mut worker) = Buffer::pair(service, 1);
+
+    let waiting = buffer.ready().await.unwrap().call("waiting");
+    assert_pending!(task::spawn(&mut worker).poll());
+    let queued = buffer.ready().await.unwrap().call("queued");
+
+    let _service = worker.into_inner();
+    assert!(waiting.await.unwrap_err().is::<error::Closed>());
+    assert!(queued.await.unwrap_err().is::<error::Closed>());
+    assert!(buffer.ready().await.unwrap_err().is::<error::Closed>());
+}
+
+#[tokio::test]
+async fn recover_failed_service_preserves_buffer_error() {
+    let (service, mut handle) = mock::pair::<_, ()>();
+    let (mut buffer, mut worker) = Buffer::pair(service, 1);
+    handle.send_error("failed");
+    let response = buffer.ready().await.unwrap().call(());
+
+    (&mut worker).await;
+    let _service = worker.into_inner();
+    assert!(response.await.unwrap_err().is::<error::ServiceError>());
+    assert!(buffer
+        .ready()
+        .await
+        .unwrap_err()
+        .is::<error::ServiceError>());
+}
+
 type Handle = mock::Handle<&'static str, &'static str>;
 type MockBuffer = Buffer<&'static str, mock::future::ResponseFuture<&'static str>>;
 

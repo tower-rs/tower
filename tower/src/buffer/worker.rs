@@ -12,13 +12,9 @@ use tokio::sync::mpsc;
 use tower_service::Service;
 
 pin_project_lite::pin_project! {
-    /// Task that handles processing the buffer. This type should not be used
-    /// directly, instead `Buffer` requires an `Executor` that can accept this task.
+    /// Drives the service for a [`Buffer`](super::Buffer).
     ///
-    /// The struct is `pub` in the private module and the type is *not* re-exported
-    /// as part of the public API. This is the "sealed" pattern to include "private"
-    /// types in public traits that are not meant for consumers of the library to
-    /// implement (only call).
+    /// Returned by [`Buffer::pair`](super::Buffer::pair).
     #[derive(Debug)]
     pub struct Worker<T, Request>
     where
@@ -44,6 +40,19 @@ where
     T: Service<Request>,
     T::Error: Into<crate::BoxError>,
 {
+    /// Consumes the worker and returns the inner service.
+    ///
+    /// Like dropping the worker, this closes the buffer. Requests that have not
+    /// reached the inner service are canceled. Responses to requests already
+    /// dispatched can still complete.
+    ///
+    /// To drain the buffer first, drop all handles and await the worker by
+    /// mutable reference. If the service failed readiness, this returns the
+    /// failed service without resetting it.
+    pub fn into_inner(self) -> T {
+        self.service
+    }
+
     pub(crate) fn new(
         service: T,
         rx: mpsc::Receiver<Message<Request, T::Future>>,
